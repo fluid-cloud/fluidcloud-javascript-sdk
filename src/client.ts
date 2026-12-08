@@ -106,7 +106,8 @@ export class Client {
   }
 
   get storage(): Storage {
-    if (!this._storage) throw notInitialized('storage', 'ensure storageAccount is provided for Azure');
+    if (!this._storage)
+      throw notInitialized('storage', 'ensure storageAccount or storageAccounts is provided for Azure');
     return this._storage;
   }
   get hasStorage(): boolean {
@@ -251,7 +252,8 @@ export async function createClient(cfg: Config, opts: ClientOptions = {}): Promi
     const storage = await maybe(
       provider === PROVIDER_AWS ||
         provider === PROVIDER_GCP ||
-        (provider === PROVIDER_AZURE && !!options.storageAccount) ||
+        (provider === PROVIDER_AZURE &&
+          (!!options.storageAccount || Object.keys(options.storageAccounts ?? {}).length > 0)) ||
         (provider === PROVIDER_OCI && !!options.namespace),
       () => initializer.createStorage(id, options),
     );
