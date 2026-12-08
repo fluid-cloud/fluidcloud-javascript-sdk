@@ -1,4 +1,7 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { Readable } from 'node:stream';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AwsCredentials, AzureCredentials, GcpCredentials, OciCredentials } from '../src/credentials/index.js';
 import { UnsupportedError } from '../src/errors.js';
 import type { StorageOperation } from '../src/provider/types/storage.js';
@@ -47,8 +50,8 @@ vi.mock('@azure/storage-blob', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@azure/storage-blob')>();
   return {
     ...actual,
-    BlobServiceClient: vi.fn().mockImplementation(function () {
-      return azureServiceClient;
+    BlobServiceClient: vi.fn().mockImplementation(function (url: string) {
+      return { ...azureServiceClient, url, accountName: new URL(url).hostname.split('.')[0] };
     }),
     StorageSharedKeyCredential: vi.fn().mockImplementation(function (account: string, key: string) {
       return { account, key };
@@ -126,7 +129,9 @@ vi.mock('oci-common', async (importOriginal) => {
 });
 
 const { S3Storage } = await import('../src/provider/aws/storage.js');
-const { BlobStorage } = await import('../src/provider/azure/storage.js');
+const { BlobStorage, migratedContainerName } = await import('../src/provider/azure/storage.js');
+const realBlob = await vi.importActual<typeof import('@azure/storage-blob')>('@azure/storage-blob');
+const azureBlob = await import('@azure/storage-blob');
 const { GcsStorage } = await import('../src/provider/gcp/storage.js');
 const { ObjectStorage } = await import('../src/provider/oci/storage.js');
 const s3 = await import('@aws-sdk/client-s3');
@@ -357,6 +362,264 @@ describe('BlobStorage (Azure)', () => {
 
   it('provider() returns "azure"', () => {
     expect(storage.provider()).toBe('azure');
+  });
+});
+
+const testAccountKey = Buffer.from('test-account-key').toString('base64');
+
+type BlobRequest = { method: string; path: string; copySource: string };
+type BlobStorageInternals = {
+  client?: import('@azure/storage-blob').BlobServiceClient;
+  sharedKeyCred?: import('@azure/storage-blob').StorageSharedKeyCredential;
+  clients: Map<string, import('@azure/storage-blob').BlobServiceClient>;
+};
+
+const userDelegationKeyXml = `<?xml version="1.0" encoding="utf-8"?><UserDelegationKey><SignedOid>o</SignedOid><SignedTid>t</SignedTid><SignedStart>2026-01-01T00:00:00Z</SignedStart><SignedExpiry>2026-01-02T00:00:00Z</SignedExpiry><SignedService>b</SignedService><SignedVersion>2020-02-10</SignedVersion><Value>${testAccountKey}</Value></UserDelegationKey>`;
+
+function handleBlobRequest(requests: BlobRequest[], req: IncomingMessage, res: ServerResponse): void {
+  const url = new URL(req.url ?? '/', 'http://localhost');
+  const copySource = (req.headers['x-ms-copy-source'] as string | undefined) ?? '';
+  requests.push({ method: req.method ?? '', path: url.pathname, copySource });
+  req.resume();
+  req.on('end', () => {
+    if (req.method === 'HEAD') {
+      res.writeHead(200, { ETag: '"etag-1"', 'x-ms-meta-Owner': 'alice', 'x-ms-meta-costcenter': 'cc-1' }).end();
+    } else if (req.method === 'GET') {
+      res.writeHead(200, { 'Content-Length': '2', ETag: '"etag-1"' }).end('ok');
+    } else if (url.searchParams.get('comp') === 'userdelegationkey') {
+      res.writeHead(200, { 'Content-Type': 'application/xml' }).end(userDelegationKeyXml);
+    } else if (copySource) {
+      res.writeHead(202, { 'x-ms-copy-id': 'copy-1', 'x-ms-copy-status': 'success' }).end();
+    } else if (req.method === 'DELETE') {
+      res.writeHead(202).end();
+    } else {
+      res.writeHead(201).end();
+    }
+  });
+}
+
+async function startRecordingBlobServer(): Promise<{
+  url: string;
+  requests: BlobRequest[];
+  close: () => Promise<void>;
+}> {
+  const requests: BlobRequest[] = [];
+  const server = createServer((req, res) => handleBlobRequest(requests, req, res));
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  return { url, requests, close: () => new Promise((resolve) => server.close(() => resolve())) };
+}
+
+function realBlobClient(serverUrl: string, account: string) {
+  const cred = new realBlob.StorageSharedKeyCredential(account, testAccountKey);
+  const client = new realBlob.BlobServiceClient(`${serverUrl}/${account}/`, cred, { retryOptions: { maxTries: 1 } });
+  return { client, cred };
+}
+
+function newRoutedBlobStorage(serverUrl: string, withDefault: boolean): InstanceType<typeof BlobStorage> {
+  const storage = new BlobStorage({ ...azureCreds, storageAccountName: '', storageAccountKey: undefined }, '');
+  const internals = storage as unknown as BlobStorageInternals;
+  internals.clients.set('orders.logs', realBlobClient(serverUrl, 'ordersacct').client);
+  internals.clients.set('invoices', realBlobClient(serverUrl, 'invoicesacct').client);
+  if (withDefault) {
+    const { client, cred } = realBlobClient(serverUrl, 'defaultacct');
+    internals.client = client;
+    internals.sharedKeyCred = cred;
+  }
+  return storage;
+}
+
+describe('BlobStorage (Azure) — multiple storage accounts', () => {
+  let server: Awaited<ReturnType<typeof startRecordingBlobServer>>;
+
+  beforeEach(async () => {
+    vi.clearAllMocks();
+    server = await startRecordingBlobServer();
+  });
+
+  afterEach(async () => {
+    await server.close();
+  });
+
+  it.each([
+    ['plain name unchanged', 'invoices', 'invoices'],
+    ['dots become dashes', 'orders.logs', 'orders-logs'],
+    ['dot next to dash collapses', 'a.-b', 'a-b'],
+    ['consecutive dots collapse', 'a..b', 'a-b'],
+    ['edge dashes trimmed', '.logs.', 'logs'],
+  ])('migratedContainerName: %s', (_name, bucket, want) => {
+    expect(migratedContainerName(bucket)).toBe(want);
+  });
+
+  it.each([
+    ['mapped bucket uses its account and migrated container', true, 'orders.logs', '/ordersacct/orders-logs/k.json'],
+    ['second mapped bucket uses its own account', true, 'invoices', '/invoicesacct/invoices/k.json'],
+    ['unmapped bucket uses default account as-is', true, 'raw.bucket', '/defaultacct/raw.bucket/k.json'],
+    ['mapped bucket works without default account', false, 'invoices', '/invoicesacct/invoices/k.json'],
+  ])('routes %s', async (_name, withDefault, bucket, wantPath) => {
+    const storage = newRoutedBlobStorage(server.url, withDefault);
+
+    await storage.put(bucket, 'k.json', Buffer.from('ok'));
+    expect((await storage.get(bucket, 'k.json')).toString()).toBe('ok');
+    await storage.delete(bucket, 'k.json');
+
+    expect(server.requests.map((r) => `${r.method} ${r.path}`)).toEqual([
+      `PUT ${wantPath}`,
+      `GET ${wantPath}`,
+      `DELETE ${wantPath}`,
+    ]);
+  });
+
+  it('unmapped bucket without default account errors without a request', async () => {
+    const storage = newRoutedBlobStorage(server.url, false);
+
+    await expect(storage.put('unknown', 'k.json', Buffer.from('ok'))).rejects.toThrow(
+      'bucket "unknown" has no storage account',
+    );
+    await expect(storage.get('unknown', 'k.json')).rejects.toThrow('bucket "unknown" has no storage account');
+    await expect(storage.listBuckets()).rejects.toThrow('no default storage account');
+    expect(server.requests).toEqual([]);
+  });
+
+  it('sends each request to the resolved account and container', async () => {
+    const storage = newRoutedBlobStorage(server.url, true);
+
+    await storage.put('orders.logs', 'k.json', Buffer.from('ok'));
+    expect(server.requests.at(-1)).toEqual({ method: 'PUT', path: '/ordersacct/orders-logs/k.json', copySource: '' });
+
+    await storage.delete('invoices', 'k.json');
+    expect(server.requests.at(-1)).toEqual({ method: 'DELETE', path: '/invoicesacct/invoices/k.json', copySource: '' });
+
+    await storage.put('raw.bucket', 'k.json', Buffer.from('ok'));
+    expect(server.requests.at(-1)).toEqual({ method: 'PUT', path: '/defaultacct/raw.bucket/k.json', copySource: '' });
+
+    await storage.upload('orders.logs', 'k.json', Readable.from([Buffer.from('ok')]), 2);
+    expect(server.requests.at(-1)).toEqual({ method: 'PUT', path: '/ordersacct/orders-logs/k.json', copySource: '' });
+    expect(server.requests).toHaveLength(4);
+  });
+
+  it.each([
+    ['mapped source signs with a user delegation key', 'orders.logs', '/ordersacct/orders-logs/src.json', true],
+    ['default source signs with the shared key', 'raw.bucket', '/defaultacct/raw.bucket/src.json', false],
+  ])('copies across accounts with a read-only SAS source: %s', async (_name, srcBucket, srcPath, wantUdk) => {
+    vi.mocked(azureBlob.generateBlobSASQueryParameters).mockImplementationOnce(
+      realBlob.generateBlobSASQueryParameters as typeof azureBlob.generateBlobSASQueryParameters,
+    );
+    const storage = newRoutedBlobStorage(server.url, true);
+
+    await storage.copy(srcBucket, 'src.json', 'invoices', 'dst.json');
+
+    const got = server.requests.at(-1);
+    expect(got?.path).toBe('/invoicesacct/invoices/dst.json');
+    const source = new URL(got?.copySource ?? '');
+    expect(`${source.origin}${source.pathname}`).toBe(`${server.url}${srcPath}`);
+    expect(source.searchParams.get('sp')).toBe('r');
+    expect(source.searchParams.get('sig')).toBeTruthy();
+    expect(server.requests.some((r) => r.method === 'POST')).toBe(wantUdk);
+  });
+
+  it('copies within one account with the plain source URL', async () => {
+    const storage = newRoutedBlobStorage(server.url, true);
+
+    await storage.copy('raw.bucket', 'src.json', 'other.bucket', 'dst.json');
+
+    expect(server.requests).toEqual([
+      {
+        method: 'PUT',
+        path: '/defaultacct/other.bucket/dst.json',
+        copySource: `${server.url}/defaultacct/raw.bucket/src.json`,
+      },
+    ]);
+    expect(azureBlob.generateBlobSASQueryParameters).not.toHaveBeenCalled();
+  });
+
+  it('copies between two buckets mapped to the same account with the plain source URL', async () => {
+    const storage = newRoutedBlobStorage(server.url, true);
+    (storage as unknown as BlobStorageInternals).clients.set(
+      'orders.archive',
+      realBlobClient(server.url, 'ordersacct').client,
+    );
+
+    await storage.copy('orders.logs', 'src.json', 'orders.archive', 'dst.json');
+
+    expect(server.requests).toEqual([
+      {
+        method: 'PUT',
+        path: '/ordersacct/orders-archive/dst.json',
+        copySource: `${server.url}/ordersacct/orders-logs/src.json`,
+      },
+    ]);
+    expect(azureBlob.generateBlobSASQueryParameters).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['mapped bucket', 'orders.logs', '/ordersacct/orders-logs/k.json'],
+    ['default bucket', 'raw.bucket', '/defaultacct/raw.bucket/k.json'],
+  ])('getMetadata() returns lower-case names: %s', async (_name, bucket, wantPath) => {
+    const storage = newRoutedBlobStorage(server.url, true);
+
+    expect(await storage.getMetadata(bucket, 'k.json')).toEqual({ owner: 'alice', costcenter: 'cc-1' });
+    expect(server.requests).toEqual([{ method: 'HEAD', path: wantPath, copySource: '' }]);
+  });
+
+  it('presigns the default account with the shared key and no request', async () => {
+    const storage = newRoutedBlobStorage(server.url, true);
+    const internals = storage as unknown as BlobStorageInternals;
+
+    const url = await storage.presignGet('raw.bucket', 'k.json', 60);
+
+    expect(url.startsWith(`${server.url}/defaultacct/raw.bucket/k.json?`)).toBe(true);
+    expect(url).toContain('sig=');
+    expect(azureBlob.generateBlobSASQueryParameters).toHaveBeenCalledWith(
+      expect.objectContaining({ containerName: 'raw.bucket', blobName: 'k.json' }),
+      internals.sharedKeyCred,
+    );
+    expect(server.requests).toEqual([]);
+  });
+
+  it('presigns a mapped bucket with a user delegation key from its own account', async () => {
+    const storage = newRoutedBlobStorage(server.url, true);
+
+    const url = await storage.presignGet('orders.logs', 'k.json', 60);
+
+    expect(url.startsWith(`${server.url}/ordersacct/orders-logs/k.json?`)).toBe(true);
+    expect(server.requests).toEqual([{ method: 'POST', path: '/ordersacct/', copySource: '' }]);
+    expect(azureBlob.generateBlobSASQueryParameters).toHaveBeenCalledWith(
+      expect.objectContaining({ containerName: 'orders-logs', blobName: 'k.json' }),
+      expect.objectContaining({ value: testAccountKey }),
+      'ordersacct',
+    );
+  });
+
+  it.each([
+    ['default account only', azureCreds, 'acct', undefined, true, 0],
+    ['mapped buckets only', { ...azureCreds, storageAccountName: '' }, '', { a: 'accta', b: 'acctb' }, false, 2],
+    ['default and mapped', azureCreds, 'acct', { a: 'accta' }, true, 1],
+    ['default from storage account param', { ...azureCreds, storageAccountName: '' }, 'acct', undefined, true, 0],
+  ])('constructs %s', (_name, creds, account, bucketAccounts, wantDefault, wantMapped) => {
+    const storage = new BlobStorage(creds, account, bucketAccounts);
+    const internals = storage as unknown as BlobStorageInternals;
+
+    expect(internals.client !== undefined).toBe(wantDefault);
+    expect(internals.clients.size).toBe(wantMapped);
+    for (const [bucket, acct] of Object.entries(bucketAccounts ?? {})) {
+      expect(internals.clients.get(bucket)?.url).toBe(`https://${acct}.blob.core.windows.net/`);
+    }
+    if (wantDefault) {
+      expect(internals.client?.url).toBe('https://acct.blob.core.windows.net/');
+      expect(internals.sharedKeyCred).toBeDefined();
+    }
+  });
+
+  it('authenticates mapped accounts with the service principal, not the shared key', async () => {
+    const { ClientSecretCredential } = await import('@azure/identity');
+    new BlobStorage(azureCreds, 'acct', { a: 'accta' });
+
+    const calls = vi.mocked(azureBlob.BlobServiceClient).mock.calls;
+    const mappedCall = calls.find(([url]) => url === 'https://accta.blob.core.windows.net/');
+    const defaultCall = calls.find(([url]) => url === 'https://acct.blob.core.windows.net/');
+    expect(mappedCall?.[1]).toBeInstanceOf(ClientSecretCredential);
+    expect(defaultCall?.[1]).toEqual({ account: 'acct', key: 'a2V5' });
   });
 });
 

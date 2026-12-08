@@ -50,6 +50,12 @@ export interface ProviderOptions {
   storageAccount?: string;
   /** Access key for Azure Blob Storage, the alternative to service-principal auth. */
   storageAccountKey?: string;
+  /**
+   * Maps a bucket name to the storage account it lives in, for buckets spread
+   * across accounts (e.g. after an S3-to-Azure migration). Mapped buckets use
+   * the entity's service principal.
+   */
+  storageAccounts?: Record<string, string>;
   /** Required for Azure Key Vault. */
   keyVaultName?: string;
   /** Azure App Configuration endpoint, https://<name>.azconfig.io. */
@@ -161,7 +167,11 @@ export class CloudServiceInitializer {
       case PROVIDER_AWS:
         return new (await loadAws()).S3Storage(entity.getAwsCredentials(), opts.region);
       case PROVIDER_AZURE: {
-        const account = required(opts.storageAccount, 'storage account name is required for Azure');
+        const hasMapped = Object.keys(opts.storageAccounts ?? {}).length > 0;
+        if (!opts.storageAccount && !hasMapped) {
+          throw new InvalidCredentialsError('storage account name is required for Azure');
+        }
+        const account = opts.storageAccount ?? '';
         const creds = entity.getAzureCredentials();
         // Storage account keys are storage-account specific, so they arrive via
         // options rather than the server credential envelope.
@@ -169,7 +179,7 @@ export class CloudServiceInitializer {
           creds.storageAccountName = account;
           creds.storageAccountKey = opts.storageAccountKey;
         }
-        return new (await loadAzure()).BlobStorage(creds, account);
+        return new (await loadAzure()).BlobStorage(creds, account, opts.storageAccounts);
       }
       case PROVIDER_OCI:
         return new (await loadOci()).ObjectStorage(

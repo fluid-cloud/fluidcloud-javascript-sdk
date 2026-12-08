@@ -11,7 +11,7 @@ import {
 } from '@azure/storage-blob';
 
 import type { AzureCredentials } from '../../credentials/index.js';
-import { wrapProviderError } from '../../errors.js';
+import { ProviderError, wrapProviderError } from '../../errors.js';
 import type {
   BucketInfo,
   MultipartCreateOptions,
@@ -29,6 +29,7 @@ import { azureCredential } from './auth.js';
 
 const CLOCK_SKEW_MS = 5 * 60 * 1000;
 const DEFAULT_MULTIPART_THRESHOLD = 64 * 1024 * 1024;
+const CROSS_ACCOUNT_COPY_EXPIRY_SECONDS = 24 * 60 * 60;
 
 async function readAll(reader: Readable): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -38,14 +39,44 @@ async function readAll(reader: Readable): Promise<Buffer> {
   return Buffer.concat(chunks);
 }
 
-/** Azure Blob Storage. */
-export class BlobStorage implements Storage {
-  private readonly client: BlobServiceClient;
-  private readonly storageAccount: string;
-  private readonly sharedKeyCred?: StorageSharedKeyCredential;
+/**
+ * Mirrors the container naming of the S3-to-Azure conversion: dots become
+ * dashes, runs of dashes collapse, edge dashes go.
+ */
+export function migratedContainerName(bucket: string): string {
+  return bucket
+    .replaceAll('.', '-')
+    .replace(/-{2,}/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
 
-  constructor(creds: AzureCredentials, storageAccount: string) {
+function blobUrl(client: BlobServiceClient, container: string, blobName: string): string {
+  return `${client.url.replace(/\/+$/, '')}/${container}/${blobName}`;
+}
+
+/**
+ * Azure Blob Storage. bucketAccounts maps a bucket name to the storage account
+ * it lives in (e.g. after an S3-to-Azure migration); those buckets use the
+ * service principal and the migrated container name. storageAccount is
+ * optional when every bucket is mapped.
+ */
+export class BlobStorage implements Storage {
+  private readonly client?: BlobServiceClient;
+  private readonly sharedKeyCred?: StorageSharedKeyCredential;
+  /** One client per bucket that lives in its own storage account; unlisted buckets use client. */
+  private readonly clients = new Map<string, BlobServiceClient>();
+
+  constructor(creds: AzureCredentials, storageAccount: string, bucketAccounts?: Record<string, string>) {
+    const entries = Object.entries(bucketAccounts ?? {});
+    if (entries.length > 0) {
+      const credential = azureCredential(creds);
+      for (const [bucket, account] of entries) {
+        this.clients.set(bucket, new BlobServiceClient(`https://${account}.blob.core.windows.net/`, credential));
+      }
+    }
+
     const accountName = creds.storageAccountName || storageAccount;
+    if (!accountName) return;
     const serviceUrl = `https://${accountName}.blob.core.windows.net/`;
 
     if (creds.storageAccountKey) {
@@ -54,7 +85,16 @@ export class BlobStorage implements Storage {
     } else {
       this.client = new BlobServiceClient(serviceUrl, azureCredential(creds));
     }
-    this.storageAccount = accountName;
+  }
+
+  /** Returns the client and container name for a bucket. */
+  private resolve(bucket: string): { client: BlobServiceClient; container: string } {
+    const mapped = this.clients.get(bucket);
+    if (mapped) return { client: mapped, container: migratedContainerName(bucket) };
+    if (!this.client) {
+      throw new ProviderError('azure', 'resolve', new Error(`bucket "${bucket}" has no storage account`));
+    }
+    return { client: this.client, container: bucket };
   }
 
   async get(container: string, blobName: string): Promise<Buffer> {
@@ -64,7 +104,8 @@ export class BlobStorage implements Storage {
 
   async getStream(container: string, blobName: string): Promise<Readable> {
     try {
-      const resp = await this.client.getContainerClient(container).getBlobClient(blobName).download();
+      const { client, container: name } = this.resolve(container);
+      const resp = await client.getContainerClient(name).getBlobClient(blobName).download();
       return resp.readableStreamBody as unknown as Readable;
     } catch (err) {
       wrapProviderError('azure', 'DownloadStream', err);
@@ -78,8 +119,9 @@ export class BlobStorage implements Storage {
     _opts?: StoragePutOptions,
   ): Promise<void> {
     try {
+      const { client, container: name } = this.resolve(container);
       const buffer = typeof data === 'string' ? Buffer.from(data) : Buffer.from(data);
-      await this.client.getContainerClient(container).getBlockBlobClient(blobName).uploadData(buffer);
+      await client.getContainerClient(name).getBlockBlobClient(blobName).uploadData(buffer);
     } catch (err) {
       wrapProviderError('azure', 'UploadBuffer', err);
     }
@@ -98,7 +140,8 @@ export class BlobStorage implements Storage {
 
   async delete(container: string, blobName: string): Promise<void> {
     try {
-      await this.client.getContainerClient(container).deleteBlob(blobName);
+      const { client, container: name } = this.resolve(container);
+      await client.getContainerClient(name).deleteBlob(blobName);
     } catch (err) {
       wrapProviderError('azure', 'DeleteBlob', err);
     }
@@ -106,8 +149,9 @@ export class BlobStorage implements Storage {
 
   async list(container: string, opts?: StorageListOptions): Promise<StorageObject[]> {
     try {
-      const pager = this.client
-        .getContainerClient(container)
+      const { client, container: name } = this.resolve(container);
+      const pager = client
+        .getContainerClient(name)
         .listBlobsFlat({ prefix: opts?.prefix })
         .byPage({ maxPageSize: opts?.maxKeys && opts.maxKeys > 0 ? opts.maxKeys : undefined });
 
@@ -131,7 +175,8 @@ export class BlobStorage implements Storage {
 
   async head(container: string, blobName: string): Promise<StorageObject> {
     try {
-      const props = await this.client.getContainerClient(container).getBlobClient(blobName).getProperties();
+      const { client, container: name } = this.resolve(container);
+      const props = await client.getContainerClient(name).getBlobClient(blobName).getProperties();
       return {
         key: blobName,
         size: props.contentLength ?? 0,
@@ -155,7 +200,8 @@ export class BlobStorage implements Storage {
 
   async getRange(container: string, blobName: string, offset: number, length: number): Promise<Buffer> {
     try {
-      const resp = await this.client.getContainerClient(container).getBlobClient(blobName).download(offset, length);
+      const { client, container: name } = this.resolve(container);
+      const resp = await client.getContainerClient(name).getBlobClient(blobName).download(offset, length);
       return readAll(resp.readableStreamBody as unknown as Readable);
     } catch (err) {
       wrapProviderError('azure', 'DownloadStream(Range)', err);
@@ -164,7 +210,8 @@ export class BlobStorage implements Storage {
 
   async deleteBulk(container: string, keys: string[]): Promise<StorageDeleteError[]> {
     if (keys.length === 0) return [];
-    const containerClient = this.client.getContainerClient(container);
+    const { client, container: name } = this.resolve(container);
+    const containerClient = client.getContainerClient(name);
     const concurrency = 10;
     const errors: StorageDeleteError[] = [];
     let index = 0;
@@ -184,10 +231,22 @@ export class BlobStorage implements Storage {
     return errors;
   }
 
-  async copy(srcContainer: string, srcBlob: string, dstContainer: string, dstBlob: string): Promise<void> {
+  async copy(srcBucket: string, srcBlob: string, dstContainer: string, dstBlob: string): Promise<void> {
     try {
-      const srcUrl = `https://${this.storageAccount}.blob.core.windows.net/${srcContainer}/${srcBlob}`;
-      await this.client.getContainerClient(dstContainer).getBlobClient(dstBlob).beginCopyFromURL(srcUrl);
+      const src = this.resolve(srcBucket);
+      const dst = this.resolve(dstContainer);
+      const srcUrl =
+        src.client.url === dst.client.url
+          ? blobUrl(src.client, src.container, srcBlob)
+          : await this.signSAS(
+              'Copy',
+              srcBucket,
+              srcBlob,
+              CROSS_ACCOUNT_COPY_EXPIRY_SECONDS,
+              BlobSASPermissions.parse('r'),
+              undefined,
+            );
+      await dst.client.getContainerClient(dst.container).getBlobClient(dstBlob).beginCopyFromURL(srcUrl);
     } catch (err) {
       wrapProviderError('azure', 'StartCopyFromURL', err);
     }
@@ -211,7 +270,8 @@ export class BlobStorage implements Storage {
   ): Promise<string> {
     try {
       const blockId = Buffer.from(`${uploadId}-${String(partNumber).padStart(6, '0')}`).toString('base64');
-      const blockBlobClient = this.client.getContainerClient(container).getBlockBlobClient(blobName);
+      const { client, container: name } = this.resolve(container);
+      const blockBlobClient = client.getContainerClient(name).getBlockBlobClient(blobName);
       await blockBlobClient.stageBlock(blockId, Buffer.from(data), data.length);
       return blockId;
     } catch (err) {
@@ -226,7 +286,8 @@ export class BlobStorage implements Storage {
     parts: MultipartPart[],
   ): Promise<void> {
     try {
-      const blockBlobClient = this.client.getContainerClient(container).getBlockBlobClient(blobName);
+      const { client, container: name } = this.resolve(container);
+      const blockBlobClient = client.getContainerClient(name).getBlockBlobClient(blobName);
       await blockBlobClient.commitBlockList(parts.map((p) => p.etag));
     } catch (err) {
       wrapProviderError('azure', 'CommitBlockList', err);
@@ -253,7 +314,8 @@ export class BlobStorage implements Storage {
     }
 
     try {
-      const blockBlobClient = this.client.getContainerClient(container).getBlockBlobClient(blobName);
+      const { client, container: name } = this.resolve(container);
+      const blockBlobClient = client.getContainerClient(name).getBlockBlobClient(blobName);
       await blockBlobClient.uploadStream(reader);
     } catch (err) {
       wrapProviderError('azure', 'UploadStream', err);
@@ -263,7 +325,8 @@ export class BlobStorage implements Storage {
   async listAll(container: string, opts?: StorageListOptions): Promise<StorageObject[]> {
     try {
       const objects: StorageObject[] = [];
-      for await (const blob of this.client.getContainerClient(container).listBlobsFlat({ prefix: opts?.prefix })) {
+      const { client, container: name } = this.resolve(container);
+      for await (const blob of client.getContainerClient(name).listBlobsFlat({ prefix: opts?.prefix })) {
         objects.push({
           key: blob.name,
           size: blob.properties.contentLength ?? 0,
@@ -311,26 +374,27 @@ export class BlobStorage implements Storage {
       wrapProviderError('azure', op, new Error(`expiry must be positive, got ${expiresInSeconds}s`));
     }
 
+    const { client, container: name } = this.resolve(container);
     const now = new Date();
     const values: BlobSASSignatureValues = {
       protocol: SASProtocol.Https,
       startsOn: new Date(now.getTime() - CLOCK_SKEW_MS),
       expiresOn: new Date(now.getTime() + expiresInSeconds * 1000),
       permissions,
-      containerName: container,
+      containerName: name,
       blobName,
       contentDisposition,
     };
 
     try {
       let sas: SASQueryParameters;
-      if (this.sharedKeyCred) {
+      if (client === this.client && this.sharedKeyCred) {
         sas = generateBlobSASQueryParameters(values, this.sharedKeyCred);
       } else {
-        const udk = await this.client.getUserDelegationKey(values.startsOn as Date, values.expiresOn as Date);
-        sas = generateBlobSASQueryParameters(values, udk, this.storageAccount);
+        const udk = await client.getUserDelegationKey(values.startsOn as Date, values.expiresOn as Date);
+        sas = generateBlobSASQueryParameters(values, udk, client.accountName);
       }
-      return `https://${this.storageAccount}.blob.core.windows.net/${container}/${blobName}?${sas.toString()}`;
+      return `${blobUrl(client, name, blobName)}?${sas.toString()}`;
     } catch (err) {
       wrapProviderError('azure', op, err);
     }
@@ -338,7 +402,8 @@ export class BlobStorage implements Storage {
 
   async getMetadata(container: string, blobName: string): Promise<Record<string, string>> {
     try {
-      const props = await this.client.getContainerClient(container).getBlobClient(blobName).getProperties();
+      const { client, container: name } = this.resolve(container);
+      const props = await client.getContainerClient(name).getBlobClient(blobName).getProperties();
       return props.metadata ?? {};
     } catch (err) {
       wrapProviderError('azure', 'GetBlobProperties(Metadata)', err);
@@ -347,7 +412,8 @@ export class BlobStorage implements Storage {
 
   async setMetadata(container: string, blobName: string, metadata: Record<string, string>): Promise<void> {
     try {
-      await this.client.getContainerClient(container).getBlobClient(blobName).setMetadata(metadata);
+      const { client, container: name } = this.resolve(container);
+      await client.getContainerClient(name).getBlobClient(blobName).setMetadata(metadata);
     } catch (err) {
       wrapProviderError('azure', 'SetBlobMetadata', err);
     }
@@ -355,7 +421,8 @@ export class BlobStorage implements Storage {
 
   async getTags(container: string, blobName: string): Promise<Record<string, string>> {
     try {
-      const resp = await this.client.getContainerClient(container).getBlobClient(blobName).getTags();
+      const { client, container: name } = this.resolve(container);
+      const resp = await client.getContainerClient(name).getBlobClient(blobName).getTags();
       return resp.tags ?? {};
     } catch (err) {
       wrapProviderError('azure', 'GetBlobTags', err);
@@ -364,7 +431,8 @@ export class BlobStorage implements Storage {
 
   async setTags(container: string, blobName: string, tags: Record<string, string>): Promise<void> {
     try {
-      await this.client.getContainerClient(container).getBlobClient(blobName).setTags(tags);
+      const { client, container: name } = this.resolve(container);
+      await client.getContainerClient(name).getBlobClient(blobName).setTags(tags);
     } catch (err) {
       wrapProviderError('azure', 'SetBlobTags', err);
     }
@@ -376,7 +444,8 @@ export class BlobStorage implements Storage {
 
   async createBucket(container: string): Promise<void> {
     try {
-      await this.client.createContainer(container);
+      const { client, container: name } = this.resolve(container);
+      await client.createContainer(name);
     } catch (err) {
       wrapProviderError('azure', 'CreateContainer', err);
     }
@@ -384,7 +453,8 @@ export class BlobStorage implements Storage {
 
   async deleteBucket(container: string): Promise<void> {
     try {
-      await this.client.deleteContainer(container);
+      const { client, container: name } = this.resolve(container);
+      await client.deleteContainer(name);
     } catch (err) {
       wrapProviderError('azure', 'DeleteContainer', err);
     }
@@ -392,8 +462,9 @@ export class BlobStorage implements Storage {
 
   async bucketExists(container: string): Promise<boolean> {
     try {
-      for await (const c of this.client.listContainers({ prefix: container })) {
-        if (c.name === container) return true;
+      const { client, container: name } = this.resolve(container);
+      for await (const c of client.listContainers({ prefix: name })) {
+        if (c.name === name) return true;
       }
       return false;
     } catch (err) {
@@ -403,6 +474,7 @@ export class BlobStorage implements Storage {
 
   async listBuckets(): Promise<BucketInfo[]> {
     try {
+      if (!this.client) throw new ProviderError('azure', 'ListContainers', new Error('no default storage account'));
       const buckets: BucketInfo[] = [];
       for await (const c of this.client.listContainers()) {
         buckets.push({ name: c.name, createdAt: c.properties.lastModified ?? new Date(0), region: '' });

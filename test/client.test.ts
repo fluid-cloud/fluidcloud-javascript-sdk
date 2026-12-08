@@ -153,6 +153,18 @@ describe('createClient', () => {
       (c: Awaited<ReturnType<typeof createClient>>) => c.hasStorage,
       true,
     ],
+    [
+      'storage with storageAccounts only',
+      { storageAccounts: { 'orders.logs': 'ordersacct' } },
+      (c: Awaited<ReturnType<typeof createClient>>) => c.hasStorage,
+      true,
+    ],
+    [
+      'storage with empty storageAccounts',
+      { storageAccounts: {} },
+      (c: Awaited<ReturnType<typeof createClient>>) => c.hasStorage,
+      false,
+    ],
     ['secrets without keyVaultName', {}, (c: Awaited<ReturnType<typeof createClient>>) => c.hasSecrets, false],
     [
       'secrets with keyVaultName',
